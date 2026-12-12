@@ -7,6 +7,7 @@ isolation, Feishu authentication, or successful cloud upload.
 import hashlib
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -130,17 +131,43 @@ def _run(argv, timeout, runner):
 
 def _probe(file, ffprobe, runner, timeout):
     raw = _run([ffprobe, "-v", "error", "-show_entries",
-                "format=duration:stream=codec_type,codec_name,channels",
+                "format=duration:stream=codec_type,codec_name,channels,duration",
                 "-of", "json", str(file)], timeout, runner)
     try:
         data = json.loads(raw)
         streams = data["streams"]
         duration = float(data["format"]["duration"])
-        if not isinstance(streams, list) or not duration > 0:
+        if not isinstance(streams, list) or not math.isfinite(duration) or duration <= 0:
             raise ValueError()
-        return streams
+        return streams, duration
     except (KeyError, TypeError, ValueError, OverflowError):
         raise MediaError("MEDIA_UNVERIFIED") from None
+
+
+def _source_duration(stdout):
+    # yt-dlp reports its extractor duration after the actual download. No
+    # additional source request or sensitive metadata file is needed.
+    values = [line.removeprefix(b"MEDIA_DURATION:") for line in stdout.splitlines()
+              if line.startswith(b"MEDIA_DURATION:")]
+    if len(values) != 1:
+        raise MediaError("MEDIA_UNVERIFIED")
+    if values[0] in (b"NA", b"null", b'"NA"'):
+        return None
+    try:
+        value = json.loads(values[0])
+        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+            raise ValueError()
+        return value
+    except (TypeError, ValueError, OverflowError):
+        raise MediaError("MEDIA_UNVERIFIED") from None
+
+
+def _check_duration(actual, expected):
+    # Allow one second for rounded source metadata and container/codec padding.
+    # This is supplementary to aborting unavailable fragments: timestamp gaps
+    # can preserve container duration even when content is missing.
+    if expected is not None and abs(actual - expected) > 1:
+        raise MediaError("MEDIA_UNVERIFIED")
 
 
 def _decode(file, ffmpeg, runner, timeout):
@@ -192,10 +219,18 @@ def extract_audio(source, output, *, runner=subprocess.run, timeout=MAX_RUNTIME_
                   "-b:a", "16k", "-vbr", "off", "-application", "audio",
                   "-map_metadata", "-1", "-fflags", "+bitexact", "-flags:a", "+bitexact",
                   "-n", str(encoded)], remaining(), runner)
-            streams = _probe(encoded, ffprobe, runner, remaining())
+            streams, duration = _probe(encoded, ffprobe, runner, remaining())
             if not any(s.get("codec_type") == "audio" and s.get("codec_name") == "opus"
                        and s.get("channels") == 1 for s in streams):
                 raise MediaError("MEDIA_UNVERIFIED")
+            source_streams, _ = _probe(source, ffprobe, runner, remaining())
+            source_audio = next((s for s in source_streams if s.get("codec_type") == "audio"), {})
+            try:
+                source_duration = float(source_audio.get("duration"))
+            except (TypeError, ValueError, OverflowError):
+                source_duration = None
+            if source_duration is not None and math.isfinite(source_duration) and source_duration > 0:
+                _check_duration(duration, source_duration)
             _decode(encoded, ffmpeg, runner, remaining())
             attrs = _digest(encoded)
             try:
@@ -220,6 +255,8 @@ def _existing_receipt(output_dir, source_key, kind, subtitles):
         if (data.get("source_sha256") != source_key or data.get("kind") != kind
                 or data.get("subtitles") is not subtitles or not data.get("artifacts")):
             raise MediaError("OUTPUT_CONFLICT")
+        if data.get("fragment_policy") != "abort":
+            raise MediaError("MEDIA_UNVERIFIED")
         verified = []
         names = {"media-receipt.json"}
         for item in data["artifacts"]:
@@ -296,7 +333,9 @@ def download_media(source_url, kind, output_dir, subtitles=False,
             source.write(source_url + "\n")
             url_file = source.name
         args = [ytdlp, "--ignore-config", "--no-progress", "--no-warnings",
-                "--no-playlist", "--restrict-filenames", "--trim-filenames", "120",
+                "--no-playlist", "--abort-on-unavailable-fragments", "--no-simulate",
+                "--print", "after_move:MEDIA_DURATION:%(duration)j",
+                "--restrict-filenames", "--trim-filenames", "120",
                 "--output", "%(id)s.%(ext)s", "--paths", str(output_dir),
                 "--batch-file", url_file]
         if kind == "video":
@@ -306,7 +345,7 @@ def download_media(source_url, kind, output_dir, subtitles=False,
         if subtitles:
             args += ["--write-subs", "--write-auto-subs", "--sub-langs", "all"]
         remaining = max(1, timeout - int(time.monotonic() - started))
-        _run(args, remaining, runner)
+        expected_duration = _source_duration(_run(args, remaining, runner))
         files = sorted(output_dir.iterdir())
         source_media = [p for p in files if p.is_file() and not p.is_symlink()
                         and p.name != Path(url_file).name
@@ -314,6 +353,9 @@ def download_media(source_url, kind, output_dir, subtitles=False,
         if len(source_media) != 1:
             raise MediaError("MEDIA_UNVERIFIED")
         media = source_media[0]
+        streams, duration = _probe(media, ffprobe, runner,
+                             max(1, timeout - int(time.monotonic() - started)))
+        _check_duration(duration, expected_duration)
         if kind == "audio":
             encoded = output_dir / (media.stem + ".normalized.opus")
             remaining = max(1, timeout - int(time.monotonic() - started))
@@ -321,8 +363,6 @@ def download_media(source_url, kind, output_dir, subtitles=False,
             media.unlink()
             media = encoded
         else:
-            streams = _probe(media, ffprobe, runner,
-                             max(1, timeout - int(time.monotonic() - started)))
             kinds = {s.get("codec_type") for s in streams}
             if not {"video", "audio"} <= kinds:
                 raise MediaError("MEDIA_UNVERIFIED")
@@ -339,7 +379,7 @@ def download_media(source_url, kind, output_dir, subtitles=False,
         if not outputs or not any(item["path"] == media.name for item in outputs):
             raise MediaError("MEDIA_UNVERIFIED")
         receipt = {"source_sha256": source_key, "kind": kind,
-                   "subtitles": subtitles, "artifacts": outputs}
+                   "subtitles": subtitles, "fragment_policy": "abort", "artifacts": outputs}
         target = output_dir / "media-receipt.json"
         with target.open("x", encoding="utf-8") as out:
             os.chmod(target, 0o600)

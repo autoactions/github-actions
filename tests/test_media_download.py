@@ -24,6 +24,7 @@ class FakeRunner:
             self.asserted_url = batch.read_text(encoding="utf-8").strip()
             output = Path(argv[argv.index("--paths") + 1])
             (output / ("source.webm" if self.kind == "audio" else "source.mp4")).write_bytes(b"source")
+            return subprocess.CompletedProcess(argv, 0, b"MEDIA_DURATION:4.0\n")
         elif argv[0].endswith("ffmpeg"):
             if "-map" in argv:
                 Path(argv[-1]).write_bytes(b"opus fixture")
@@ -57,6 +58,18 @@ class MediaDownloadTests(unittest.TestCase):
         second = media.extract_audio(source,self.root/"second.opus")
         self.assertEqual(first["sha256"], second["sha256"])
         self.assertEqual((self.root/"first.opus").read_bytes(),(self.root/"second.opus").read_bytes())
+
+    @unittest.skipUnless(media.shutil.which("ffmpeg") and media.shutil.which("ffprobe"), "requires FFmpeg")
+    def test_real_audio_track_can_be_shorter_than_video_container(self):
+        source = self.root/"different-tracks.mp4"
+        subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i","testsrc2=size=160x90:rate=10:duration=4",
+                        "-f","lavfi","-i","sine=frequency=440:duration=1","-c:v","mpeg4","-c:a","aac",
+                        str(source)], check=True)
+        output = self.root/"audio.opus"
+        media.extract_audio(source, output)
+        actual = float(subprocess.check_output(["ffprobe","-v","error","-show_entries","format=duration",
+                                               "-of","csv=p=0",str(output)]))
+        self.assertAlmostEqual(1.0, actual, delta=0.1)
 
     def test_runtime_uses_native_version_flag_for_ffmpeg_and_ffprobe(self):
         calls = []
@@ -97,6 +110,39 @@ class MediaDownloadTests(unittest.TestCase):
         self.assertEqual(1, sum(call[0].endswith("fake-yt-dlp") for call in runner.calls))
         self.assertIn("--format", runner.calls[0])
         self.assertIn("--merge-output-format", runner.calls[0])
+
+    def test_missing_fragment_cannot_produce_success_receipt(self):
+        class MissingFragmentRunner(FakeRunner):
+            def __call__(self, argv, **kwargs):
+                if argv[0].endswith("fake-yt-dlp") and "--abort-on-unavailable-fragments" in argv:
+                    return subprocess.CompletedProcess(argv, 1, b"")
+                return super().__call__(argv, **kwargs)
+        for kind in ("video", "audio"):
+            with self.subTest(kind=kind):
+                output = self.root / ("missing-" + kind)
+                with patch.object(media, "validate_source_url", side_effect=lambda value, **kwargs: value), \
+                        patch.object(media.shutil, "which", side_effect=lambda name: "/usr/bin/" + name):
+                    with self.assertRaises(media.MediaError):
+                        media.download_media("https://media.example.org/a", kind, output,
+                                             ytdlp=str(self.ytdlp), runner=MissingFragmentRunner(kind))
+                self.assertFalse((output / "media-receipt.json").exists())
+
+    def test_known_source_duration_rejects_short_media_before_receipt(self):
+        class ShortMediaRunner(FakeRunner):
+            def __call__(self, argv, **kwargs):
+                result = super().__call__(argv, **kwargs)
+                if argv[0].endswith("fake-yt-dlp"):
+                    return subprocess.CompletedProcess(argv, 0, b"MEDIA_DURATION:12.0\n")
+                return result
+        for kind in ("video", "audio"):
+            with self.subTest(kind=kind):
+                output = self.root / ("short-" + kind)
+                with patch.object(media, "validate_source_url", side_effect=lambda value, **kwargs: value), \
+                        patch.object(media.shutil, "which", side_effect=lambda name: "/usr/bin/" + name):
+                    with self.assertRaisesRegex(media.MediaError, "MEDIA_UNVERIFIED"):
+                        media.download_media("https://media.example.org/a", kind, output,
+                                             ytdlp=str(self.ytdlp), runner=ShortMediaRunner(kind))
+                self.assertFalse((output / "media-receipt.json").exists())
 
     def test_audio_is_reencoded_to_opus_mono_and_decoded(self):
         runner = FakeRunner("audio")
@@ -155,6 +201,21 @@ class MediaDownloadTests(unittest.TestCase):
                 media.download_media("https://media.example.org/a", "video", output,
                                      ytdlp=str(self.ytdlp), runner=runner)
 
+    def test_legacy_local_receipt_not_promoted_to_new_verified_download(self):
+        runner = FakeRunner("video")
+        output = self.root / "legacy"
+        url = "https://media.example.org/a"
+        with patch.object(media, "validate_source_url", side_effect=lambda value, **kwargs: value), \
+                patch.object(media.shutil, "which", side_effect=lambda name: "/usr/bin/" + name):
+            media.download_media(url, "video", output, ytdlp=str(self.ytdlp), runner=runner)
+            path = output / "media-receipt.json"
+            data = json.loads(path.read_text())
+            data.pop("fragment_policy")
+            path.write_text(json.dumps(data))
+            with self.assertRaisesRegex(media.MediaError, "MEDIA_UNVERIFIED"):
+                media.download_media(url, "video", output, ytdlp=str(self.ytdlp), runner=runner)
+        self.assertEqual(1, sum(call[0].endswith("fake-yt-dlp") for call in runner.calls))
+
     def test_receipt_reuse_rejects_untracked_files(self):
         runner = FakeRunner("video")
         output = self.root / "video"
@@ -173,7 +234,7 @@ class MediaDownloadTests(unittest.TestCase):
                 if argv[0].endswith("fake-yt-dlp"):
                     output = Path(argv[argv.index("--paths") + 1])
                     (output / "source.opus").write_bytes(b"source opus")
-                    return subprocess.CompletedProcess(argv, 0, b"")
+                    return subprocess.CompletedProcess(argv, 0, b"MEDIA_DURATION:NA\n")
                 return super().__call__(argv, **kwargs)
 
         runner = OpusSourceRunner("audio")
